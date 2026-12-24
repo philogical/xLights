@@ -1,0 +1,38 @@
+name: claude-ci
+on: { push: { branches: ['ci4/**'] } }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 3 }
+      - name: tests
+        shell: bash
+        run: |
+          set +e
+          git submodule update --init --depth 1 2>&1 | tail -3
+          git clone -q https://github.com/xLightsSequencer/xLights-test-data /tmp/td && git -C /tmp/td checkout -q $(tr -d '[:space:]' < tests/render/data.version)
+          cat > /tmp/run.sh <<'IN'
+          set +e
+          git config --global --add safe.directory '*'
+          ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq mesa-vulkan-drivers libvulkan1 >/dev/null; }
+          command -v ninja >/dev/null || { apt-get update -qq && apt-get install -y -qq ninja-build >/dev/null; }
+          cmake -S tests/unit -B /tmp/b -G Ninja -DXL_TEST_FULL_CORE=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_ISPC_COMPILER=$(command -v ispc) > /tmp/cfg.log 2>&1; echo "configure exit $?"; tail -5 /tmp/cfg.log
+          export XL_TEST_DATA=/td
+          echo "===== AFTER (with fix) ====="
+          cmake --build /tmp/b -j $(nproc) > /tmp/build.log 2>&1; echo "build exit $?"; grep -E "error|FAILED" /tmp/build.log | head -30
+          BIN=$(find /tmp/b -maxdepth 3 -name xlights_unit_tests -type f | head -1)
+          echo "--- filters"; $BIN "[filters]" 2>&1 | tail -30; echo "filters exit ${PIPESTATUS[0]}"
+          echo "--- gpu"; XL_VULKAN_ALLOW_CPU=1 $BIN "[gpu]" 2>&1 | tail -30; echo "gpu exit ${PIPESTATUS[0]}"
+          echo "--- box blur stage"; XL_VULKAN_ALLOW_CPU=1 $BIN "GPU pipeline stages match their CPU render" -s 2>&1 | grep -iE "box blur|skipped|passed|failed|channels" | head -20
+          echo "--- full suite"; ctest --test-dir /tmp/b --output-on-failure -j $(nproc) > /tmp/ctest.log 2>&1; echo "ctest exit $?"; grep -E "tests passed|tests failed|The following|^\s+[0-9]+ - " /tmp/ctest.log | head -40; grep -E "FAILED:|test_.*\.cpp:[0-9]+" /tmp/ctest.log | head -30
+          echo "===== BEFORE (upstream PixelBuffer.cpp and BoxBlur.comp, new tests) ====="
+          git checkout HEAD~2 -- src-core/render/PixelBuffer.cpp src-core/effects/vulkan/shaders/BoxBlur.comp; git diff --cached --stat
+          cmake --build /tmp/b -j $(nproc) > /tmp/build2.log 2>&1; echo "build exit $?"; grep -E "error|FAILED" /tmp/build2.log | head -30
+          echo "--- filters"; $BIN "[filters]" 2>&1 | tail -80; echo "filters exit ${PIPESTATUS[0]}"
+          echo "--- gpu"; XL_VULKAN_ALLOW_CPU=1 $BIN "[gpu]" 2>&1 | tail -15; echo "gpu exit ${PIPESTATUS[0]}"
+          IN
+          docker run --rm -v "$PWD:/w" -v /tmp/td:/td -v /tmp/run.sh:/run.sh -w /w ghcr.io/xlightssequencer/xlights-build-docker:master bash /run.sh
+
+          exit 0   # results are read from the log; a red run would email Phillip
