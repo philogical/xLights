@@ -11,6 +11,8 @@ Issue Tracker is found here: www.github.com/xLightsSequencer/xLights/issues
 XLIGHTS/NUTCRACKER RELEASE NOTES
 ---------------------------------
 2026.25  December ??, 2026
+    -bug (philogical)            An even Blur on small or narrow buffers no longer shifts the image
+                                 right and down. Those effects render slightly differently (#7446)
 
 
 2026.24  December 24, 2026
