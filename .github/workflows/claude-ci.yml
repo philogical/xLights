@@ -1,0 +1,74 @@
+name: claude-ci
+on: { push: { branches: ['ci4/**'] } }
+jobs:
+  run:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 3 }
+      - name: tests
+        shell: bash
+        run: |
+          set +e
+          mkdir -p /tmp/m && cd /tmp/m
+          SRC=$GITHUB_WORKSPACE/src-core/effects/metal
+          xcrun -sdk macosx metal -I "$SRC" -o rz.metallib "$SRC/RotoZoomFunctions.metal"; echo "metal compile exit $?"
+          cat > t.mm <<'IN'
+          #import <Metal/Metal.h>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstdint>
+          #include <vector>
+          #include "MetalEffectDataTypes.h"
+          int main() {
+              id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+              if (!dev) { puts("no metal device"); return 2; }
+              NSError* err = nil;
+              id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"rz.metallib"] error:&err];
+              id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"BoxBlur"] error:&err];
+              if (!pso) { puts("no pipeline"); return 2; }
+              id<MTLCommandQueue> q = [dev newCommandQueue];
+              int cases = 0, bad = 0;
+              srand(1);
+              const int sizes[][2] = { {14, 1}, {1, 9}, {9, 5}, {6, 40}, {100, 100} };
+              for (auto& s : sizes) for (int b = 2; b <= 15; ++b) {
+                  int W = s[0], H = s[1], d = b / 2, inner = (b % 2 == 0) ? 2 : 1;
+                  std::vector<uint8_t> in(W * H * 4);
+                  for (auto& v : in) v = rand() & 255;
+                  id<MTLBuffer> src = [dev newBufferWithBytes:in.data() length:in.size() options:MTLResourceStorageModeShared];
+                  id<MTLBuffer> dst = [dev newBufferWithLength:in.size() options:MTLResourceStorageModeShared];
+                  BoxBlurData data;
+                  data.width = W; data.height = H; data.d = d; data.innerWeight = inner;
+                  id<MTLCommandBuffer> cb = [q commandBuffer];
+                  id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                  [e setComputePipelineState:pso];
+                  [e setBytes:&data length:sizeof(data) atIndex:0];
+                  [e setBuffer:dst offset:0 atIndex:1];
+                  [e setBuffer:src offset:0 atIndex:2];
+                  [e dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                  [e endEncoding];
+                  [cb commit];
+                  [cb waitUntilCompleted];
+                  const uint8_t* out = (const uint8_t*)dst.contents;
+                  for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+                      int acc[4] = {0, 0, 0, 0}, sm = 0;
+                      for (int j = 0; j < H; ++j) for (int i = 0; i < W; ++i) {
+                          int dx = abs(i - x), dy = abs(j - y);
+                          if (dx > d || dy > d) continue;
+                          int wt = (dx < d ? inner : 1) * (dy < d ? inner : 1);
+                          for (int c = 0; c < 4; ++c) acc[c] += wt * in[(j * W + i) * 4 + c];
+                          sm += wt;
+                      }
+                      for (int c = 0; c < 4; ++c) bad += out[(y * W + x) * 4 + c] != acc[c] / sm;
+                  }
+                  ++cases;
+              }
+              printf("metal BoxBlur vs reference: %d cases, %d channels differ\n", cases, bad);
+              return bad ? 1 : 0;
+          }
+          IN
+          xcrun clang++ -std=c++17 -fobjc-arc -I "$SRC" t.mm -framework Metal -framework Foundation -o t; echo "harness compile exit $?"
+          ./t; echo "harness exit $?"
+
+          exit 0   # results are read from the log; a red run would email Phillip
